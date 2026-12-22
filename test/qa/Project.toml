@@ -1,0 +1,11 @@
+[deps]
+Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
+SciMLBenchmarkTools = "b3e5b1b7-25c3-43e1-aa53-a808f58c84c6"
+SciMLTesting = "09d9d899-5365-40a9-917a-5f67fddea283"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[compat]
+Aqua = "0.8.11"
+SciMLBenchmarkTools = "0.1"
+SciMLTesting = "2.8"
+julia = "1.10"

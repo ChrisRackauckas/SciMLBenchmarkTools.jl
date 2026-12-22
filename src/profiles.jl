@@ -1,0 +1,386 @@
+"""
+    BenchmarkContext
+
+Structured summary of the problem and environment properties used by [`benchmark_plan`](@ref)
+to select and configure compatible solvers.
+"""
+struct BenchmarkContext
+    domain::Symbol
+    state_dim::Int
+    isinplace::Bool
+    has_static_variant::Bool
+    has_analytic::Bool
+    has_jac::Bool
+    has_mass_matrix::Bool
+    mass_matrix_structure::Symbol
+    mass_matrix_representation::Symbol
+    has_callbacks::Bool
+    jacobian_structure::Symbol
+    device::Symbol
+    dense_output::Bool
+    accuracy_regime::Symbol
+    providers::Vector{Symbol}
+end
+
+"""
+    AbstractBenchmarkProfile
+
+Supertype for declarative cross-domain benchmark profiles.
+"""
+abstract type AbstractBenchmarkProfile end
+
+_profile_domain(::AbstractBenchmarkProfile) = :generic
+_detect_providers(env::Module) = Symbol[]
+
+"""
+    benchmark_context(prob, profile::AbstractBenchmarkProfile; env = Main,
+        static_prob = nothing, dense_output = false, accuracy_regime = :standard)
+        -> BenchmarkContext
+
+Inspect `prob` and `env` to construct a [`BenchmarkContext`](@ref) for `profile`.
+"""
+function benchmark_context(
+        prob,
+        profile::AbstractBenchmarkProfile;
+        env::Module = Main,
+        static_prob = nothing,
+        dense_output::Bool = false,
+        accuracy_regime::Symbol = (hasproperty(profile, :accuracies) && !isempty(profile.accuracies)) ? first(profile.accuracies) : :standard,
+    )
+    f = hasproperty(prob, :f) ? prob.f : nothing
+    state_dim = hasproperty(prob, :u0) && prob.u0 !== nothing ? length(prob.u0) : 0
+    iip = f !== nothing ? SciMLBase.isinplace(prob) : false
+    analytic = f !== nothing ? SciMLBase.has_analytic(f) : false
+    has_jac = f !== nothing && hasproperty(f, :jac) && f.jac !== nothing
+    has_cb = hasproperty(prob, :kwargs) && haskey(prob.kwargs, :callback)
+    jac_struct = if f !== nothing && hasproperty(f, :jac_prototype) && f.jac_prototype !== nothing
+        nameof(typeof(f.jac_prototype)) == :SparseMatrixCSC ? :sparse : :structured
+    else
+        :dense
+    end
+    return BenchmarkContext(
+        _profile_domain(profile),
+        state_dim,
+        iip,
+        static_prob !== nothing,
+        analytic,
+        has_jac,
+        false,
+        :none,
+        :uniform_scaling,
+        has_cb,
+        jac_struct,
+        :cpu,
+        dense_output,
+        accuracy_regime,
+        _detect_providers(env),
+    )
+end
+
+"""
+    LaneSpec
+
+Concrete execution specification for one work-precision lane inside a [`BenchmarkPlan`](@ref).
+"""
+struct LaneSpec
+    name::Symbol
+    setups::Vector{Dict{Symbol, Any}}
+    spec_ids::Vector{Symbol}
+    abstols::Vector{Float64}
+    reltols::Vector{Float64}
+    error_estimates::Vector{Symbol}
+    default_error_estimate::Symbol
+    solve_kwargs::NamedTuple
+    reference::Any
+end
+
+function Base.show(io::IO, lane::LaneSpec)
+    return print(
+        io, "LaneSpec(:", lane.name, ", setups=", length(lane.setups),
+        ", errors=", lane.error_estimates, ", default=:", lane.default_error_estimate, ")"
+    )
+end
+
+"""
+    PlotSpec
+
+One deterministic view entry in a [`PlotPlan`](@ref).
+"""
+struct PlotSpec
+    id::String
+    title::String
+    lane::Symbol
+    kind::Symbol
+    error_estimate::Symbol
+    family::Union{Nothing, Symbol}
+    tags::Union{Nothing, Vector{Symbol}}
+    reference_tags::Union{Nothing, Vector{Symbol}}
+    best_n::Int
+end
+
+"""
+    PlotPlan(specs::Vector{PlotSpec})
+
+Deterministic, inspectable sequence of views built by [`benchmark_plan`](@ref) and
+executed by [`autoplot`](@ref) / [`plot_views`](@ref).
+"""
+struct PlotPlan
+    specs::Vector{PlotSpec}
+end
+
+function Base.show(io::IO, plan::PlotPlan)
+    return print(io, "PlotPlan(", length(plan.specs), " views)")
+end
+
+"""
+    BenchmarkPlan
+
+Fully expanded, inspectable benchmark execution plan produced by [`benchmark_plan`](@ref).
+Inspect `plan` (or `show(plan)`) before running [`execute_plan`](@ref) to review all
+lanes, included/skipped configurations, budgets, and plot views.
+"""
+struct BenchmarkPlan
+    problem_name::String
+    prob::Any
+    profile::AbstractBenchmarkProfile
+    context::BenchmarkContext
+    lanes::Vector{LaneSpec}
+    dispositions::Vector{CandidateDisposition}
+    skipped::Vector{CandidateDisposition}
+    plot_plan::PlotPlan
+    budget::NamedTuple
+    fingerprint::String
+end
+
+function Base.show(io::IO, plan::BenchmarkPlan)
+    println(
+        io, "BenchmarkPlan(\"", plan.problem_name, "\", profile=", typeof(plan.profile),
+        ", lanes=", length(plan.lanes), ", included=", count(d -> d.included, plan.dispositions),
+        ", skipped=", length(plan.skipped), ", views=", length(plan.plot_plan.specs),
+        ", fingerprint=", plan.fingerprint[1:min(12, end)], "...)"
+    )
+    for lane in plan.lanes
+        println(io, "  lane :", lane.name, " — ", length(lane.setups), " setups, errors=", lane.error_estimates)
+    end
+    if !isempty(plan.skipped)
+        println(io, "  skipped (", length(plan.skipped), "):")
+        for disp in plan.skipped[1:min(8, end)]
+            println(io, "    - ", disp.spec_id, ": ", disp.reason)
+        end
+        length(plan.skipped) > 8 && println(io, "    ... and ", length(plan.skipped) - 8, " more")
+    end
+    return nothing
+end
+
+function _evaluate_spec(spec::AlgorithmSpec, ctx::BenchmarkContext, env::Module, exclude_set::Set{Symbol})
+    spec.id in exclude_set && return (false, "excluded by profile/caller")
+    spec.unavailable_reason !== nothing && return (false, spec.unavailable_reason)
+    if spec.applicable !== nothing
+        res = spec.applicable(ctx, env)
+        if res isa Tuple
+            res[1] || return (false, String(res[2]))
+        elseif res isa Bool
+            res || return (false, "inapplicable to benchmark context")
+        end
+    end
+    return (true, "included")
+end
+
+function _spec_to_setup(
+        spec::AlgorithmSpec, ctx::BenchmarkContext, env::Module,
+        profile::AbstractBenchmarkProfile;
+        prob_choice::Union{Nothing, Int} = nothing,
+        name_suffix::String = "",
+        extra_tags::Vector{Symbol} = Symbol[],
+    )
+    alg = spec.factory(ctx, env)
+    tags = Symbol[]
+    append!(tags, spec.families)
+    push!(tags, spec.provider)
+    append!(tags, spec.domains)
+    append!(tags, spec.roles)
+    if hasproperty(profile, :reference_ids) && spec.id in profile.reference_ids && :reference ∉ tags
+        push!(tags, :reference)
+    end
+    append!(tags, spec.tags)
+    append!(tags, extra_tags)
+    if name_suffix == "Static"
+        filter!(t -> t !== :reference, tags)
+    end
+    unique!(tags)
+    entry = Dict{Symbol, Any}(
+        :alg => alg,
+        :tags => tags,
+        :spec_id => spec.id,
+        :name => isempty(name_suffix) ? spec.name : "$(spec.name) $name_suffix",
+    )
+    prob_choice !== nothing && (entry[:prob_choice] = prob_choice)
+    for (k, v) in pairs(spec.solve_kwargs)
+        entry[k] = v
+    end
+    return entry
+end
+
+const _LANE_LABELS = Dict{Symbol, String}(
+    :endpoint => "Endpoint",
+    :dense_output => "Dense Output",
+    :autodiff_variants => "AutoDiff Variants",
+)
+
+const _FAMILY_LABELS = Dict{Symbol, String}()
+
+_lane_label(lane::Symbol) = get(_LANE_LABELS, lane, titlecase(replace(string(lane), "_" => " ")))
+_family_label(fam::Symbol) = get(_FAMILY_LABELS, fam, titlecase(replace(string(fam), "_" => " ")))
+
+function _build_plot_plan(
+        lanes::Vector{LaneSpec};
+        best_n::Int = 1,
+        include_all::Bool = false,
+        all_error_estimates::Bool = false,
+        best_ranking::Symbol = :time,
+    )
+    best_ranking in (:time, :pareto) || throw(
+        ArgumentError("Unknown best_ranking :$best_ranking; expected :time or :pareto")
+    )
+    best_kind = best_ranking === :pareto ? :best_of_families_pareto : :best_of_families
+    specs = PlotSpec[]
+    for lane in lanes
+        has_ref = any(s -> :reference in get(s, :tags, Symbol[]) && :static ∉ get(s, :tags, Symbol[]), lane.setups)
+        overlay_ref_tags = has_ref ? [:reference, :pareto_reference] : [:pareto_reference]
+        all_ref_tags = has_ref ? [:reference] : nothing
+        has_ext = any(s -> :external in get(s, :tags, Symbol[]), lane.setups)
+        has_static = any(s -> :static in get(s, :tags, Symbol[]), lane.setups)
+        fams = Symbol[]
+        tuning_fams = Symbol[]
+        for s in lane.setups
+            stags = get(s, :tags, Symbol[])
+            all_tags = _combined_tags(s[:alg], stags, get(s, :auto_tags, true))
+            if :tuning in stags
+                for t in all_tags
+                    tag_kind(t) === :family && t ∉ tuning_fams && push!(tuning_fams, t)
+                end
+                continue
+            end
+            for t in all_tags
+                tag_kind(t) === :family && t ∉ fams && push!(fams, t)
+            end
+        end
+        sort!(fams)
+        sort!(tuning_fams)
+
+        errs = all_error_estimates ? lane.error_estimates : [lane.default_error_estimate]
+        lane_lbl = _lane_label(lane.name)
+        for err in errs
+            before_count = length(specs)
+            suffix = length(errs) > 1 ? "_$(err)" : ""
+            lane_tag = length(lanes) > 1 ? "$(lane.name)_" : ""
+            if include_all
+                push!(
+                    specs,
+                    PlotSpec(
+                        "$(lane_tag)all$(suffix)",
+                        "$(lane_lbl): All Methods ($(err))",
+                        lane.name, :all, err, nothing, nothing, all_ref_tags, best_n,
+                    ),
+                )
+            end
+            if !isempty(fams)
+                push!(
+                    specs,
+                    PlotSpec(
+                        "$(lane_tag)best_of_families$(suffix)",
+                        "$(lane_lbl): Best of Families ($(err))",
+                        lane.name, best_kind, err, nothing, nothing, nothing, best_n,
+                    ),
+                )
+            end
+            for fam in fams
+                fam_lbl = _family_label(fam)
+                push!(
+                    specs,
+                    PlotSpec(
+                        "$(lane_tag)family_$(fam)$(suffix)",
+                        "$(lane_lbl): $(fam_lbl) ($(err))",
+                        lane.name, :family, err, fam, [fam], overlay_ref_tags, best_n,
+                    ),
+                )
+            end
+            if has_ext
+                push!(
+                    specs,
+                    PlotSpec(
+                        "$(lane_tag)external_baselines$(suffix)",
+                        "$(lane_lbl): Cross-Package Comparison ($(err))",
+                        lane.name, :tags, err, nothing, [:external], overlay_ref_tags, best_n,
+                    ),
+                )
+            end
+            if has_static
+                push!(
+                    specs,
+                    PlotSpec(
+                        "$(lane_tag)static_comparison$(suffix)",
+                        "$(lane_lbl): Static vs Mutable ($(err))",
+                        lane.name, :static_comparison, err, nothing, nothing, nothing, best_n,
+                    ),
+                )
+            end
+            for fam in tuning_fams
+                fam_lbl = _family_label(fam)
+                push!(
+                    specs,
+                    PlotSpec(
+                        "$(lane_tag)tuning_$(fam)$(suffix)",
+                        "$(lane_lbl): $(fam_lbl) Tuning ($(err))",
+                        lane.name, :tuning, err, fam, nothing, overlay_ref_tags, best_n,
+                    ),
+                )
+            end
+            if length(specs) == before_count && !isempty(lane.setups)
+                push!(
+                    specs,
+                    PlotSpec(
+                        "$(lane_tag)all$(suffix)",
+                        "$(lane_lbl): All Methods ($(err))",
+                        lane.name, :all, err, nothing, nothing, all_ref_tags, best_n,
+                    ),
+                )
+            end
+        end
+    end
+    return PlotPlan(specs)
+end
+
+function _plan_fingerprint(
+        problem_name::String,
+        profile::AbstractBenchmarkProfile,
+        ctx::BenchmarkContext,
+        lanes::Vector{LaneSpec},
+        budget::NamedTuple;
+        extra_meta::AbstractString = "",
+    )
+    io = IOBuffer()
+    println(io, "problem=", problem_name)
+    println(io, "profile=", nameof(typeof(profile)), "|coverage=", profile.coverage, "|external=", profile.external)
+    isempty(extra_meta) || println(io, "extra=", extra_meta)
+    println(io, "dim=", ctx.state_dim, "|iip=", ctx.isinplace, "|static=", ctx.has_static_variant)
+    println(io, "budget=numruns=", budget.numruns, "|maxiters=", budget.maxiters, "|timeout=", budget.timeout)
+    for lane in lanes
+        println(io, "lane=", lane.name, "|abstols=", lane.abstols, "|reltols=", lane.reltols, "|errs=", lane.error_estimates)
+        for (s, sid) in zip(lane.setups, lane.spec_ids)
+            println(io, "  spec=", sid, "|name=", get(s, :name, ""), "|tags=", get(s, :tags, Symbol[]))
+        end
+    end
+    return bytes2hex(sha256(take!(io)))
+end
+
+"""
+    benchmark_plan(prob, profile::AbstractBenchmarkProfile; kwargs...) -> BenchmarkPlan
+
+Expand `profile` and `prob` into a deterministic, inspectable [`BenchmarkPlan`](@ref)
+without executing any solves. Domain packages and profile modules specialize
+`benchmark_plan` for concrete [`AbstractBenchmarkProfile`](@ref) subtypes.
+"""
+function benchmark_plan(prob, profile::AbstractBenchmarkProfile; kwargs...)
+    throw(ArgumentError("No benchmark_plan method implemented for profile type $(typeof(profile))"))
+end

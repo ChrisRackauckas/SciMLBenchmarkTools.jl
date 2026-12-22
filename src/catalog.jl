@@ -1,0 +1,286 @@
+const _CATALOG_LOCK = ReentrantLock()
+const _CATALOG_PROVIDERS = Dict{Symbol, Function}()
+
+"""
+    AlgorithmSpec(; id, name, factory, families = (), provider = :generic,
+        domains = (), coverage = :recommended, roles = (), tags = (),
+        applicable = nothing, solve_kwargs = NamedTuple(), supports_dense = false,
+        supports_inplace = true, supports_static = false, supports_autodiff = false,
+        supports_mass_matrix = false, supports_differential_vars_dense = false,
+        unavailable_reason = nothing, extra = NamedTuple())
+
+Specification for a benchmarkable solver configuration in an [`AlgorithmCatalog`](@ref).
+Domain-specific capability flags (such as nonlinear, optimization, or linear-solver traits)
+are stored in `extra`.
+"""
+struct AlgorithmSpec
+    id::Symbol
+    name::String
+    factory::Any
+    families::Tuple{Vararg{Symbol}}
+    provider::Symbol
+    domains::Tuple{Vararg{Symbol}}
+    coverage::Symbol
+    roles::Tuple{Vararg{Symbol}}
+    tags::Tuple{Vararg{Symbol}}
+    applicable::Any
+    solve_kwargs::NamedTuple
+    supports_dense::Bool
+    supports_inplace::Bool
+    supports_static::Bool
+    supports_autodiff::Bool
+    supports_mass_matrix::Bool
+    supports_differential_vars_dense::Bool
+    unavailable_reason::Union{Nothing, String}
+    extra::NamedTuple
+end
+
+function AlgorithmSpec(;
+        id::Symbol,
+        name::AbstractString = String(id),
+        factory,
+        families = (),
+        provider::Symbol = :generic,
+        domains = (),
+        coverage::Symbol = :recommended,
+        roles = (),
+        tags = (),
+        applicable = nothing,
+        solve_kwargs::NamedTuple = NamedTuple(),
+        supports_dense::Bool = false,
+        supports_inplace::Bool = true,
+        supports_static::Bool = false,
+        supports_autodiff::Bool = false,
+        supports_mass_matrix::Bool = false,
+        supports_differential_vars_dense::Bool = false,
+        unavailable_reason::Union{Nothing, AbstractString} = nothing,
+        extra::NamedTuple = NamedTuple(),
+    )
+    coverage in (:core, :recommended, :comprehensive) || throw(
+        ArgumentError("Unknown coverage level :$coverage; expected :core, :recommended, or :comprehensive")
+    )
+    reason = unavailable_reason === nothing ? nothing : String(unavailable_reason)
+    return AlgorithmSpec(
+        id,
+        String(name),
+        factory,
+        Tuple{Vararg{Symbol}}(families),
+        provider,
+        Tuple{Vararg{Symbol}}(domains),
+        coverage,
+        Tuple{Vararg{Symbol}}(roles),
+        Tuple{Vararg{Symbol}}(tags),
+        applicable,
+        solve_kwargs,
+        supports_dense,
+        supports_inplace,
+        supports_static,
+        supports_autodiff,
+        supports_mass_matrix,
+        supports_differential_vars_dense,
+        reason,
+        extra,
+    )
+end
+
+function Base.show(io::IO, spec::AlgorithmSpec)
+    return print(
+        io, "AlgorithmSpec(:", spec.id, ", name=\"", spec.name,
+        "\", provider=:", spec.provider, ", coverage=:", spec.coverage, ")"
+    )
+end
+
+"""
+    CandidateDisposition(spec_id, name, provider, included, reason)
+
+Record whether a catalog candidate was included in a [`BenchmarkPlan`](@ref) or skipped,
+along with the human-readable reason.
+"""
+struct CandidateDisposition
+    spec_id::Symbol
+    name::String
+    provider::Symbol
+    included::Bool
+    reason::String
+end
+
+function Base.show(io::IO, disp::CandidateDisposition)
+    state = disp.included ? "included" : "skipped"
+    return print(io, "CandidateDisposition(:", disp.spec_id, ", ", state, ": ", disp.reason, ")")
+end
+
+"""
+    AlgorithmCatalog(specs::Vector{AlgorithmSpec})
+
+Collection of [`AlgorithmSpec`](@ref) entries across solver providers and domains.
+"""
+struct AlgorithmCatalog
+    specs::Vector{AlgorithmSpec}
+end
+
+AlgorithmCatalog() = AlgorithmCatalog(AlgorithmSpec[])
+
+function Base.show(io::IO, catalog::AlgorithmCatalog)
+    return print(io, "AlgorithmCatalog(", length(catalog.specs), " specs)")
+end
+
+"""
+    register_catalog_provider!(provider_id::Symbol, builder::Function)
+
+Register an external catalog provider `builder(env::Module) -> Vector{AlgorithmSpec}` to be
+included by [`default_catalog`](@ref).
+"""
+function register_catalog_provider!(provider_id::Symbol, builder::Function)
+    lock(_CATALOG_LOCK) do
+        return _CATALOG_PROVIDERS[provider_id] = builder
+    end
+    return provider_id
+end
+
+"""
+    unregister_catalog_provider!(provider_id::Symbol)
+
+Remove a catalog provider previously added with [`register_catalog_provider!`](@ref).
+"""
+function unregister_catalog_provider!(provider_id::Symbol)
+    lock(_CATALOG_LOCK) do
+        return delete!(_CATALOG_PROVIDERS, provider_id)
+    end
+    return provider_id
+end
+
+function _unwrap_unionall(T)
+    u = T
+    while u isa UnionAll
+        u = u.body
+    end
+    return u
+end
+
+function _extract_spec_type(m::Method)
+    sig = _unwrap_unionall(m.sig)
+    sig isa DataType || return nothing
+    length(sig.parameters) == 2 || return nothing
+    arg = _unwrap_unionall(sig.parameters[2])
+    arg isa DataType || return nothing
+    arg <: Type && length(arg.parameters) == 1 || return nothing
+    target = arg.parameters[1]
+    T = target isa TypeVar ? target.ub : target
+    (T === Any || T === Union{} || T isa Union) && return nothing
+    return T
+end
+
+function _type_has_autodiff(T)
+    u = _unwrap_unionall(T)
+    return u isa DataType && (:autodiff in fieldnames(u))
+end
+
+function _default_provider_for_type(T)
+    return Symbol(lowercase(String(nameof(parentmodule(_unwrap_unionall(T))))))
+end
+
+function _wrap_constructor(ctor, T, solve_kwargs::NamedTuple)
+    if ctor !== nothing
+        return (ctx, env) -> applicable(ctor, ctx, env) ? ctor(ctx, env) : ctor()
+    end
+    return (_ctx, _env) -> isempty(solve_kwargs) ? T() : T(; solve_kwargs...)
+end
+
+"""
+    _spec_from_scimlbase(T, entry::SciMLBase.AbstractAlgSpec)
+
+Extension hook converting a loaded `SciMLBase.alg_spec(T)` entry into an
+[`AlgorithmSpec`](@ref). Returns `nothing` for unsupported spec subtypes.
+"""
+_spec_from_scimlbase(T, entry) = nothing
+
+const _COVERAGE_ORDER = Dict{Symbol, Int}(:core => 1, :recommended => 2, :comprehensive => 3)
+
+function _scimlbase_catalog_specs()
+    specs = AlgorithmSpec[]
+    (isdefined(SciMLBase, :alg_spec) && isdefined(SciMLBase, :AbstractAlgSpec)) || return specs
+    seen_types = Set{Any}()
+    seen_ids = Set{Symbol}()
+    for m in methods(SciMLBase.alg_spec)
+        T = _extract_spec_type(m)
+        T === nothing && continue
+        T in seen_types && continue
+        push!(seen_types, T)
+        raw = SciMLBase.alg_spec(T)
+        raw === nothing && continue
+        entries = raw isa SciMLBase.AbstractAlgSpec ? (raw,) : raw
+        for entry in entries
+            entry isa SciMLBase.AbstractAlgSpec || continue
+            spec = _spec_from_scimlbase(T, entry)
+            spec === nothing && continue
+            spec.id in seen_ids && continue
+            push!(seen_ids, spec.id)
+            push!(specs, spec)
+        end
+    end
+    sort!(specs; by = s -> (get(_COVERAGE_ORDER, s.coverage, 99), s.provider, s.id))
+    return specs
+end
+
+function _external_catalog_specs(env::Module)
+    return AlgorithmSpec[]
+end
+
+"""
+    default_catalog(; env::Module = Main) -> AlgorithmCatalog
+
+Construct the default [`AlgorithmCatalog`](@ref) from loaded `SciMLBase.alg_spec`
+definitions and any providers registered via [`register_catalog_provider!`](@ref).
+"""
+function default_catalog(; env::Module = Main)
+    specs = _scimlbase_catalog_specs()
+    seen_ids = Set(s.id for s in specs)
+    providers = lock(_CATALOG_LOCK) do
+        return copy(_CATALOG_PROVIDERS)
+    end
+    for s in _external_catalog_specs(env)
+        s.id in seen_ids && continue
+        push!(seen_ids, s.id)
+        push!(specs, s)
+    end
+    for k in sort!(collect(keys(providers)))
+        for s in providers[k](env)
+            s.id in seen_ids && continue
+            push!(seen_ids, s.id)
+            push!(specs, s)
+        end
+    end
+    return AlgorithmCatalog(specs)
+end
+
+"""
+    catalog_specs(catalog::AlgorithmCatalog; domain = nothing, coverage = :comprehensive,
+        external = :available, internal_providers = Set{Symbol}()) -> Vector{AlgorithmSpec}
+
+Filter an [`AlgorithmCatalog`](@ref) by `domain`, `coverage` level (`:core`,
+`:recommended`, or `:comprehensive`), and `external` policy (`:available`, `:only`, or
+`:none`).
+"""
+function catalog_specs(
+        catalog::AlgorithmCatalog;
+        domain::Union{Nothing, Symbol} = nothing,
+        coverage::Symbol = :comprehensive,
+        external::Symbol = :available,
+        internal_providers = nothing,
+    )
+    haskey(_COVERAGE_ORDER, coverage) || throw(
+        ArgumentError("Unknown coverage level :$coverage; expected :core, :recommended, or :comprehensive")
+    )
+    external in (:available, :only, :none) || throw(
+        ArgumentError("Unknown external policy :$external; expected :available, :only, or :none")
+    )
+    max_level = _COVERAGE_ORDER[coverage]
+    return filter(catalog.specs) do spec
+        (domain === nothing || domain in spec.domains) || return false
+        _COVERAGE_ORDER[spec.coverage] <= max_level || return false
+        is_ext = internal_providers === nothing ? (:external in spec.tags) : !(spec.provider in internal_providers)
+        external === :none && is_ext && return false
+        external === :only && !is_ext && return false
+        return true
+    end
+end
