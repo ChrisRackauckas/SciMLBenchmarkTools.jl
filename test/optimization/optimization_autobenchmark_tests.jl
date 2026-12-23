@@ -965,3 +965,55 @@ if _HAS_LIVE_OPT
         end
     end
 end
+
+
+@testset "Constrained-only filtering on unconstrained problems" begin
+    tag_spec = AlgorithmSpec(
+        id = :mock_opt_cons_tag,
+        name = "MockConsTag",
+        factory = (_ctx, _env) -> _MockLocalConsAlg(),
+        families = (:interior_point,),
+        provider = :mock_opt_filter,
+        domains = (:optimization,),
+        coverage = :recommended,
+        tags = (:constrained_only,),
+        extra = (spec_kind = :optimization,),
+    )
+    extra_spec = AlgorithmSpec(
+        id = :mock_opt_req_cons_extra,
+        name = "MockReqConsExtra",
+        factory = (_ctx, _env) -> _MockLocalConsAlg(),
+        families = (:interior_point,),
+        provider = :mock_opt_filter,
+        domains = (:optimization,),
+        coverage = :recommended,
+        extra = (spec_kind = :optimization, requires_constraints = true),
+    )
+    free_spec = AlgorithmSpec(
+        id = :mock_opt_free,
+        name = "MockFree",
+        factory = (_ctx, _env) -> _MockLocalConsAlg(),
+        families = (:quasi_newton,),
+        provider = :mock_opt_filter,
+        domains = (:optimization,),
+        coverage = :recommended,
+        extra = (spec_kind = :optimization,),
+    )
+    cat = AlgorithmCatalog([tag_spec, extra_spec, free_spec])
+    opt_f = SciMLBase.OptimizationFunction(_mock_rosenbrock, _MockFakeAD())
+    prob_u = SciMLBase.OptimizationProblem(opt_f, zeros(2), [1.0, 100.0])
+    prob_b = SciMLBase.OptimizationProblem(opt_f, zeros(2), [1.0, 100.0]; lb = [-2.0, -2.0], ub = [2.0, 2.0])
+    cons_f = SciMLBase.OptimizationFunction(_mock_rosenbrock, _MockFakeAD(); cons = (res, x, p) -> (res[1] = x[1] + x[2]; nothing))
+    prob_c = SciMLBase.OptimizationProblem(cons_f, zeros(2), [1.0, 100.0]; lcons = [-1.0], ucons = [1.0])
+
+    plan_u = benchmark_plan(prob_u, LocalOptimization(; coverage = :recommended); catalog = cat, env = @__MODULE__)
+    @test plan_u.lanes[1].spec_ids == [:mock_opt_free]
+    @test any(d -> d.spec_id === :mock_opt_cons_tag && !d.included, plan_u.skipped)
+    @test any(d -> d.spec_id === :mock_opt_req_cons_extra && !d.included, plan_u.skipped)
+
+    plan_b = benchmark_plan(prob_b, LocalOptimization(; coverage = :recommended); catalog = cat, env = @__MODULE__)
+    @test Set(plan_b.lanes[1].spec_ids) == Set([:mock_opt_free, :mock_opt_cons_tag, :mock_opt_req_cons_extra])
+
+    plan_c = benchmark_plan(prob_c, LocalOptimization(; coverage = :recommended); catalog = cat, env = @__MODULE__)
+    @test Set(plan_c.lanes[1].spec_ids) == Set([:mock_opt_free, :mock_opt_cons_tag, :mock_opt_req_cons_extra])
+end

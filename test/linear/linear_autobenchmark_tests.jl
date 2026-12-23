@@ -208,8 +208,10 @@ end
         @test :linear_solver in s[:tags]
     end
     plot_ids = Set(ps.id for ps in plan.plot_plan.specs)
-    @test "family_lu" in plot_ids
-    @test "family_qr" in plot_ids
+    @test "best_of_families" in plot_ids
+    @test "all" in plot_ids
+    @test !("family_lu" in plot_ids)
+    @test !("family_qr" in plot_ids)
     @test !("family_linear" in plot_ids)
 
     # Dispatch preservation regression: LinearProblem{false}(Transpose(A), b)
@@ -555,4 +557,75 @@ end
     @test occursin("SparseSPD", md)
     @test occursin(":factorize", md)
     @test occursin(":resolve", md)
+end
+
+
+@testset "Symmetric-only filtering and direct-cached Default" begin
+    sym_tag_spec = AlgorithmSpec(
+        id = :fake_sym_tag,
+        name = "FakeSymTag",
+        factory = (_ctx, _env) -> LUFactorization(),
+        families = (:lu,),
+        provider = :linearsolve,
+        domains = (:linear,),
+        coverage = :core,
+        tags = (:symmetric_only,),
+        extra = (linear_alg = true, dense = true, sparse = false, iterative = false, spd_only = false, rectangular = false, gpu = false, distributed = false),
+    )
+    sym_fam_spec = AlgorithmSpec(
+        id = :fake_sym_fam,
+        name = "FakeSymFam",
+        factory = (_ctx, _env) -> LUFactorization(),
+        families = (:symmetric,),
+        provider = :linearsolve,
+        domains = (:linear,),
+        coverage = :core,
+        extra = (linear_alg = true, dense = true, sparse = false, iterative = false, spd_only = false, rectangular = false, gpu = false, distributed = false),
+    )
+    lu_spec = AlgorithmSpec(
+        id = :fake_lu_ok,
+        name = "FakeLU",
+        factory = (_ctx, _env) -> LUFactorization(),
+        families = (:lu,),
+        provider = :linearsolve,
+        domains = (:linear,),
+        coverage = :core,
+        extra = (linear_alg = true, dense = true, sparse = false, iterative = false, spd_only = false, rectangular = false, gpu = false, distributed = false),
+    )
+    cat = AlgorithmCatalog([sym_tag_spec, sym_fam_spec, lu_spec])
+
+    A_ns = [4.0 1.0 0.0; 2.0 5.0 1.0; 0.0 0.0 3.0]
+    A_sym = [4.0 1.0 0.0; 1.0 5.0 2.0; 0.0 2.0 3.0]
+    b = [1.0, 2.0, 3.0]
+
+    plan_ns = benchmark_plan(LinearProblem(A_ns, b), DenseLinearSolve(coverage = :core); catalog = cat)
+    @test plan_ns.lanes[1].spec_ids == [:fake_lu_ok]
+    @test any(d -> d.spec_id === :fake_sym_tag && occursin("non-symmetric", d.reason), plan_ns.skipped)
+    @test any(d -> d.spec_id === :fake_sym_fam && occursin("non-symmetric", d.reason), plan_ns.skipped)
+
+    plan_sym = benchmark_plan(LinearProblem(A_sym, b), DenseLinearSolve(coverage = :core); catalog = cat)
+    @test Set(plan_sym.lanes[1].spec_ids) == Set([:fake_lu_ok, :fake_sym_tag, :fake_sym_fam])
+
+    plan_override = benchmark_plan(LinearProblem(A_ns, b), DenseLinearSolve(coverage = :core, symmetric = true); catalog = cat)
+    @test Set(plan_override.lanes[1].spec_ids) == Set([:fake_lu_ok, :fake_sym_tag, :fake_sym_fam])
+
+    # direct_default caches Default (alg === nothing) on direct-only linear lanes
+    plan_direct_def = benchmark_plan(
+        LinearProblem(A_sym, b),
+        DenseLinearSolve(coverage = :core, include_iterative = false, abstols = [1.0e-4, 1.0e-8], numruns = 1),
+    )
+    @test plan_direct_def.lanes[1].solve_kwargs.direct_default === true
+
+    wp_cached = WorkPrecision(
+        LinearProblem(A_sym, b), nothing, [1.0e-4, 1.0e-6, 1.0e-8], [1.0e-4, 1.0e-6, 1.0e-8];
+        name = "Default", numruns = 1, direct_default = true,
+    )
+    @test wp_cached.times[1] == wp_cached.times[2] == wp_cached.times[3]
+    @test wp_cached.errors.relres[1] == wp_cached.errors.relres[2] == wp_cached.errors.relres[3]
+
+    plan_iter_def = benchmark_plan(
+        LinearProblem(A_sym, b),
+        DenseLinearSolve(coverage = :core, include_iterative = true, abstols = [1.0e-4, 1.0e-8], numruns = 1),
+    )
+    @test plan_iter_def.lanes[1].solve_kwargs.direct_default === false
 end

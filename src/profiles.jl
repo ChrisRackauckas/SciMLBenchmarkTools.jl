@@ -370,6 +370,7 @@ function _build_plot_plan(
         has_ext = any(s -> :external in get(s, :tags, Symbol[]) && :tuning ∉ get(s, :tags, Symbol[]), lane.setups)
         has_static = any(s -> :static in get(s, :tags, Symbol[]), lane.setups)
         fams = Symbol[]
+        fam_counts = Dict{Symbol, Int}()
         tuning_fams = Symbol[]
         for s in lane.setups
             stags = get(s, :tags, Symbol[])
@@ -380,12 +381,33 @@ function _build_plot_plan(
                 end
                 continue
             end
+            :static in stags && continue
+            seen_in_setup = Set{Symbol}()
             for t in all_tags
-                tag_kind(t) === :family && t ∉ fams && push!(fams, t)
+                if tag_kind(t) === :family
+                    t ∉ fams && push!(fams, t)
+                    if t ∉ seen_in_setup
+                        push!(seen_in_setup, t)
+                        fam_counts[t] = get(fam_counts, t, 0) + 1
+                    end
+                end
             end
         end
         sort!(fams)
         sort!(tuning_fams)
+        multi_fams = [fam for fam in fams if get(fam_counts, fam, 0) > 1]
+        is_direct_only_linear = (lane.name === :factorize || lane.name === :resolve) &&
+            !any(s -> :iterative in get(s, :tags, Symbol[]), lane.setups)
+        emit_best = length(fams) > 1
+        emitted_fams = if is_direct_only_linear
+            multi_fams
+        elseif length(fams) == 1
+            fams
+        else
+            multi_fams
+        end
+        emit_direct_all = is_direct_only_linear && !include_all &&
+            length(fams) > 1 && length(multi_fams) <= 1 && !isempty(lane.setups)
 
         errs = all_error_estimates ? lane.error_estimates : [lane.default_error_estimate]
         lane_lbl = _lane_label(lane.name)
@@ -393,7 +415,7 @@ function _build_plot_plan(
             before_count = length(specs)
             suffix = length(errs) > 1 ? "_$(err)" : ""
             lane_tag = length(lanes) > 1 ? "$(lane.name)_" : ""
-            if include_all
+            if include_all || emit_direct_all
                 push!(
                     specs,
                     PlotSpec(
@@ -403,7 +425,7 @@ function _build_plot_plan(
                     ),
                 )
             end
-            if !isempty(fams)
+            if emit_best
                 push!(
                     specs,
                     PlotSpec(
@@ -413,7 +435,7 @@ function _build_plot_plan(
                     ),
                 )
             end
-            for fam in fams
+            for fam in emitted_fams
                 fam_lbl = _family_label(fam)
                 push!(
                     specs,
