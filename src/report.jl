@@ -404,6 +404,14 @@ function autoplot(
     return Dict{String, WorkPrecisionSet}(spec.id => subset for (spec, subset) in views)
 end
 
+function _sanitize_markdown_cell(s; max_len::Int = 240)
+    cleaned = strip(replace(string(s), r"\s+" => " "))
+    if length(cleaned) > max_len
+        cleaned = first(cleaned, max_len) * "..."
+    end
+    return replace(cleaned, "|" => "\\|")
+end
+
 """
     failure_table(report::BenchmarkReport) -> String
 
@@ -419,7 +427,7 @@ function failure_table(report::BenchmarkReport)
             io,
             "| ", f.lane, " | ", f.algorithm_name, " | ",
             @sprintf("%.3g", f.abstol), " | ", @sprintf("%.3g", f.reltol),
-            " | ", f.status, " | ", f.detail, " |",
+            " | ", f.status, " | ", _sanitize_markdown_cell(f.detail), " |",
         )
     end
     return String(take!(io))

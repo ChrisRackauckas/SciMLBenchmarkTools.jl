@@ -1,6 +1,7 @@
 const _LINEAR_VALID_OUTPUTS = (:factorize, :endpoint, :resolve, :cache_reuse)
 const _LINEAR_VALID_ERRORS = (:relres, :l2, :linf, :l∞)
 const _LINEAR_SPD_MAX_CHECK_DIM = 256
+const _LINEAR_SYM_MAX_CHECK_DIM = 2048
 
 function _normalize_linear_profile_kwargs(;
         coverage::Symbol,
@@ -12,6 +13,7 @@ function _normalize_linear_profile_kwargs(;
         include_gpu::Bool,
         include_distributed::Bool,
         spd::Union{Nothing, Bool},
+        symmetric::Union{Nothing, Bool},
         rectangular::Union{Nothing, Bool},
         abstols,
         reltols,
@@ -54,6 +56,7 @@ function _normalize_linear_profile_kwargs(;
         include_gpu,
         include_distributed,
         spd,
+        symmetric,
         rectangular,
         abs_vec,
         rel_vec,
@@ -71,7 +74,7 @@ end
         outputs = (:factorize,), external = :available,
         include_iterative = false, include_cache_reuse = false,
         include_gpu = false, include_distributed = false,
-        spd = nothing, rectangular = nothing,
+        spd = nothing, symmetric = nothing, rectangular = nothing,
         abstols = nothing, reltols = nothing,
         numruns = 20, maxiters = 1000, timeout = nothing,
         reference_ids = (:default_linear_solver, :lu, :qr),
@@ -98,7 +101,10 @@ and `appxsol`.
 `rectangular` is auto-detected from `prob.A` when left as `nothing`. `spd` is
 auto-detected via `LinearAlgebra.isposdef` for square matrices up to `256 × 256`;
 larger matrices are left unchecked (skipping `spd_only` solvers) unless `spd = true`
-is passed explicitly.
+is passed explicitly. `symmetric` is auto-detected via `LinearAlgebra.issymmetric` for
+square matrices up to `2048 × 2048`; larger matrices are left unchecked (skipping
+`:symmetric_only` / `:symmetric`-family solvers) unless `symmetric = true` is passed
+explicitly.
 """
 struct DenseLinearSolve <: AbstractBenchmarkProfile
     coverage::Symbol
@@ -110,6 +116,7 @@ struct DenseLinearSolve <: AbstractBenchmarkProfile
     include_gpu::Bool
     include_distributed::Bool
     spd::Union{Nothing, Bool}
+    symmetric::Union{Nothing, Bool}
     rectangular::Union{Nothing, Bool}
     abstols::Union{Nothing, Vector{Float64}}
     reltols::Union{Nothing, Vector{Float64}}
@@ -131,6 +138,7 @@ function DenseLinearSolve(;
         include_gpu::Bool = false,
         include_distributed::Bool = false,
         spd::Union{Nothing, Bool} = nothing,
+        symmetric::Union{Nothing, Bool} = nothing,
         rectangular::Union{Nothing, Bool} = nothing,
         abstols = nothing,
         reltols = nothing,
@@ -144,7 +152,7 @@ function DenseLinearSolve(;
     fields = _normalize_linear_profile_kwargs(;
         coverage, accuracies, outputs, external,
         include_iterative, include_cache_reuse, include_gpu, include_distributed,
-        spd, rectangular, abstols, reltols, numruns, maxiters, timeout,
+        spd, symmetric, rectangular, abstols, reltols, numruns, maxiters, timeout,
         reference_ids, exclude, extra_setups,
     )
     return DenseLinearSolve(fields...)
@@ -155,7 +163,7 @@ end
         outputs = (:factorize,), external = :available,
         include_iterative = false, include_cache_reuse = false,
         include_gpu = false, include_distributed = false,
-        spd = nothing, rectangular = nothing,
+        spd = nothing, symmetric = nothing, rectangular = nothing,
         abstols = nothing, reltols = nothing,
         numruns = 20, maxiters = 1000, timeout = nothing,
         reference_ids = (:default_linear_solver, :umfpack, :klu),
@@ -182,7 +190,10 @@ and `appxsol`.
 `rectangular` is auto-detected from `prob.A` when left as `nothing`. `spd` is
 auto-detected via `LinearAlgebra.isposdef` for square matrices up to `256 × 256`;
 larger matrices are left unchecked (skipping `spd_only` solvers) unless `spd = true`
-is passed explicitly.
+is passed explicitly. `symmetric` is auto-detected via `LinearAlgebra.issymmetric` for
+square matrices up to `2048 × 2048`; larger matrices are left unchecked (skipping
+`:symmetric_only` / `:symmetric`-family solvers) unless `symmetric = true` is passed
+explicitly.
 """
 struct SparseLinearSolve <: AbstractBenchmarkProfile
     coverage::Symbol
@@ -194,6 +205,7 @@ struct SparseLinearSolve <: AbstractBenchmarkProfile
     include_gpu::Bool
     include_distributed::Bool
     spd::Union{Nothing, Bool}
+    symmetric::Union{Nothing, Bool}
     rectangular::Union{Nothing, Bool}
     abstols::Union{Nothing, Vector{Float64}}
     reltols::Union{Nothing, Vector{Float64}}
@@ -215,6 +227,7 @@ function SparseLinearSolve(;
         include_gpu::Bool = false,
         include_distributed::Bool = false,
         spd::Union{Nothing, Bool} = nothing,
+        symmetric::Union{Nothing, Bool} = nothing,
         rectangular::Union{Nothing, Bool} = nothing,
         abstols = nothing,
         reltols = nothing,
@@ -228,7 +241,7 @@ function SparseLinearSolve(;
     fields = _normalize_linear_profile_kwargs(;
         coverage, accuracies, outputs, external,
         include_iterative, include_cache_reuse, include_gpu, include_distributed,
-        spd, rectangular, abstols, reltols, numruns, maxiters, timeout,
+        spd, symmetric, rectangular, abstols, reltols, numruns, maxiters, timeout,
         reference_ids, exclude, extra_setups,
     )
     return SparseLinearSolve(fields...)
@@ -300,6 +313,17 @@ function _spd_status(A; max_check_dim::Int = _LINEAR_SPD_MAX_CHECK_DIM)
     size(A, 1) <= max_check_dim || return :unknown
     return try
         LinearAlgebra.isposdef(A) ? :true : :false
+    catch
+        :false
+    end
+end
+
+function _symmetric_status(A; max_check_dim::Int = _LINEAR_SYM_MAX_CHECK_DIM)
+    A isa AbstractMatrix || return :false
+    size(A, 1) == size(A, 2) || return :false
+    size(A, 1) <= max_check_dim || return :unknown
+    return try
+        LinearAlgebra.issymmetric(A) ? :true : :false
     catch
         :false
     end
@@ -560,6 +584,7 @@ function _linear_profile_fingerprint_meta(profile::_LinearBenchmarkProfile)
         "|gpu=", profile.include_gpu,
         "|dist=", profile.include_distributed,
         "|spd=", profile.spd,
+        "|sym=", profile.symmetric,
         "|rect=", profile.rectangular,
     )
 end
@@ -601,6 +626,7 @@ function WorkPrecision(
         numruns = 20, seconds = 2, timeout = nothing,
         timeseries_errors = nothing, dense_errors = nothing,
         cache_reuse::Bool = false, resolve_b = nothing,
+        direct_default::Bool = false,
         tags::Vector{Symbol} = Symbol[], auto_tags::Bool = true, kwargs...
     )
     length(abstols) == length(reltols) || throw(
@@ -633,7 +659,7 @@ function WorkPrecision(
     end
     solve_kwargs = NamedTuple(p for p in pairs(kwargs) if p.first !== :prob_choice)
 
-    is_direct = _is_direct_linear_alg(alg)
+    is_direct = _is_direct_linear_alg(alg) || (alg === nothing && direct_default)
     A_ref = _prob.A
     b_target = cache_reuse ? (resolve_b === nothing ? _derive_resolve_rhs(_prob.b) : resolve_b) : _prob.b
     b_ref = b_target isa AbstractArray ? deepcopy(b_target) : b_target
@@ -717,6 +743,8 @@ function benchmark_plan(
     is_sparse_profile = profile isa SparseLinearSolve
     spd_state = profile.spd === nothing ? _spd_status(prob.A) : (profile.spd ? :true : :false)
     is_spd = spd_state === :true
+    sym_state = profile.symmetric === nothing ? _symmetric_status(prob.A) : (profile.symmetric ? :true : :false)
+    is_sym = sym_state === :true
     is_rect = profile.rectangular === nothing ? _is_rectangular_matrix(prob.A) : profile.rectangular
 
     exclude_set = Set{Symbol}(profile.exclude)
@@ -740,6 +768,7 @@ function benchmark_plan(
         is_iterative = get(spec.extra, :iterative, :iterative in spec.tags)
         is_polyalgorithm = :polyalgorithm in spec.families
         spd_only = get(spec.extra, :spd_only, :spd in spec.tags)
+        sym_only = Bool(get(spec.extra, :symmetric_only, false)) || :symmetric_only in spec.tags || :symmetric in spec.families
         supports_rect = get(spec.extra, :rectangular, :rectangular in spec.tags)
         is_gpu_offload = :gpu_offload in spec.families || :gpu in spec.tags
         is_distributed = get(spec.extra, :distributed, :distributed in spec.families || :mpi in spec.tags)
@@ -755,6 +784,12 @@ function benchmark_plan(
                 "SPD-only solver skipped: matrix definiteness not auto-checked above $(_LINEAR_SPD_MAX_CHECK_DIM)×$(_LINEAR_SPD_MAX_CHECK_DIM) (set spd = true to include)"
             else
                 "SPD-only solver skipped for non-SPD matrix"
+            end
+        elseif sym_only && !is_sym
+            if sym_state === :unknown
+                "symmetric-only solver skipped: matrix symmetry not auto-checked above $(_LINEAR_SYM_MAX_CHECK_DIM)×$(_LINEAR_SYM_MAX_CHECK_DIM) (set symmetric = true to include)"
+            else
+                "symmetric-only solver skipped for non-symmetric matrix"
             end
         elseif is_rect && !supports_rect
             "solver does not support rectangular systems"
@@ -848,7 +883,7 @@ function benchmark_plan(
                 reltols,
                 [:relres, :l2],
                 :relres,
-                (cache_reuse = false,),
+                (cache_reuse = false, direct_default = !profile.include_iterative),
                 reference,
             ),
         )
@@ -866,7 +901,7 @@ function benchmark_plan(
                 reltols,
                 [:relres, :l2],
                 :relres,
-                (cache_reuse = true,),
+                (cache_reuse = true, direct_default = !profile.include_iterative),
                 nothing,
             ),
         )

@@ -220,3 +220,106 @@ end
     @test occursin("| EmptyAlg | 0/3 |", md)
     @test !occursin("| EmptyAlg | 0/5 |", md)
 end
+
+@testset "failure_table detail sanitization" begin
+    lane = LaneSpec(:endpoint, Dict{Symbol, Any}[], Symbol[], [1.0e-4], [1.0e-4], [:final], :final, NamedTuple(), nothing)
+    ctx = BenchmarkContext(:generic, 2, false, false, false, false, false, :none, :none, false, :dense, :cpu, false, :standard, Symbol[])
+    plan = BenchmarkPlan("fail-sanitize", nothing, MockProfile(), ctx, [lane], CandidateDisposition[], CandidateDisposition[], PlotPlan(PlotSpec[]), (; numruns = 1), "fp-fail")
+    long_msg = "Boom | pipe\r\n   line2\t\tline3 " * repeat("x", 260)
+    f = BenchmarkFailure(:endpoint, :bad, "BadAlg", 1.0e-4, 1.0e-4, :error, long_msg)
+    rep = BenchmarkReport(plan, Dict{Symbol, WorkPrecisionSet}(), Symbol[], [f], CandidateDisposition[], Dict{Symbol, Any}(), "fp-fail")
+
+    md = failure_table(rep)
+    lines = split(chomp(md), '\n')
+    @test length(lines) == 3
+    row = lines[3]
+    @test occursin("Boom \\| pipe line2 line3", row)
+    @test !occursin('\r', row)
+    @test occursin("...", row)
+    # Count unescaped pipes: 6 columns => 7 unescaped pipe delimiters
+    unescaped_pipes = length(collect(eachmatch(r"(?<!\\)\|", row)))
+    @test unescaped_pipes == 7
+end
+
+@testset "best_of_families excludes 0-usable candidates" begin
+    errs_ok = StructArray([(final = 1.0e-3,), (final = 1.0e-5,)])
+    errs_bad = StructArray([(final = NaN,), (final = Inf,)])
+    errs_neg_t = StructArray([(final = 1.0e-4,), (final = 1.0e-6,)])
+    wp_ok = WorkPrecision(nothing, [1.0e-3, 1.0e-5], [1.0e-3, 1.0e-5], errs_ok, [0.01, 0.02], nothing, nothing, "GoodA", :final, 2, [:newton])
+    wp_bad_a = WorkPrecision(nothing, [1.0e-3, 1.0e-5], [1.0e-3, 1.0e-5], errs_bad, [0.01, 0.02], nothing, nothing, "DeadA", :final, 2, [:newton])
+    wp_bad_b = WorkPrecision(nothing, [1.0e-3, 1.0e-5], [1.0e-3, 1.0e-5], errs_bad, [0.01, 0.02], nothing, nothing, "DeadB", :final, 2, [:trust_region])
+    wp_zero_t = WorkPrecision(nothing, [1.0e-3, 1.0e-5], [1.0e-3, 1.0e-5], errs_neg_t, [0.0, -1.0], nothing, nothing, "ZeroTimeC", :final, 2, [:quasi_newton])
+    wp_set = WorkPrecisionSet(
+        [wp_ok, wp_bad_a, wp_bad_b, wp_zero_t], 4, [1.0e-3, 1.0e-5], [1.0e-3, 1.0e-5], nothing,
+        [Dict{Symbol, Any}(:alg => i) for i in 1:4],
+        ["GoodA", "DeadA", "DeadB", "ZeroTimeC"], :final, nothing, [:final],
+    )
+
+    @test isempty(best_by_tag(wp_set, :trust_region).wps)
+    @test isempty(best_by_tag(wp_set, :quasi_newton).wps)
+    @test [wp.name for wp in best_by_tag(wp_set, :newton; n = 2).wps] == ["GoodA"]
+    @test [wp.name for wp in best_of_families(wp_set, [:newton, :trust_region, :quasi_newton]).wps] == ["GoodA"]
+    @test_throws ArgumentError best_of_families(wp_set, [:trust_region, :quasi_newton])
+
+    for kind in (:best_of_families, :best_of_families_pareto)
+        spec = PlotSpec("best", "Best", :endpoint, kind, :final, nothing, nothing, nothing, 1)
+        sub = SciMLBenchmarkTools._execute_plot_spec(wp_set, spec)
+        @test [wp.name for wp in sub.wps] == ["GoodA"]
+    end
+end
+
+@testset "_build_plot_plan concise family and direct-linear rules" begin
+    mk_setup = (name, tags) -> Dict{Symbol, Any}(:alg => nothing, :name => name, :tags => tags, :auto_tags => false)
+
+    # 1 distinct family => omit best_of_families, emit only family plot
+    lane_1fam = LaneSpec(
+        :endpoint,
+        [mk_setup("N1", [:newton]), mk_setup("N2", [:newton])],
+        [:n1, :n2], [1.0e-4], [1.0e-4], [:final], :final, NamedTuple(), nothing,
+    )
+    ids_1fam = Set(ps.id for ps in SciMLBenchmarkTools._build_plot_plan([lane_1fam]).specs)
+    @test "family_newton" in ids_1fam
+    @test !("best_of_families" in ids_1fam)
+
+    # >1 families => omit 1-solver family plots
+    lane_multi = LaneSpec(
+        :endpoint,
+        [mk_setup("N1", [:newton]), mk_setup("N2", [:newton]), mk_setup("T1", [:trust_region])],
+        [:n1, :n2, :t1], [1.0e-4], [1.0e-4], [:final], :final, NamedTuple(), nothing,
+    )
+    ids_multi = Set(ps.id for ps in SciMLBenchmarkTools._build_plot_plan([lane_multi]).specs)
+    @test "best_of_families" in ids_multi
+    @test "family_newton" in ids_multi
+    @test !("family_trust_region" in ids_multi)
+
+    # Direct-only linear lane with <= 1 multi-solver families emits best_of_families + multi + all
+    lane_lin_1 = LaneSpec(
+        :factorize,
+        [mk_setup("LU1", [:lu, :direct]), mk_setup("LU2", [:lu, :direct]), mk_setup("QR1", [:qr, :direct]), mk_setup("SVD1", [:svd, :direct])],
+        [:lu1, :lu2, :qr1, :svd1], [1.0e-4], [1.0e-4], [:relres], :relres, NamedTuple(), nothing,
+    )
+    ids_lin_1 = Set(ps.id for ps in SciMLBenchmarkTools._build_plot_plan([lane_lin_1]).specs)
+    @test ids_lin_1 == Set(["all", "best_of_families", "family_lu"])
+
+    # Direct-only linear lane with >= 2 multi-solver families omits :all and 1-solver families
+    lane_lin_2 = LaneSpec(
+        :factorize,
+        [
+            mk_setup("LU1", [:lu, :direct]), mk_setup("LU2", [:lu, :direct]),
+            mk_setup("QR1", [:qr, :direct]), mk_setup("QR2", [:qr, :direct]),
+            mk_setup("SVD1", [:svd, :direct]),
+        ],
+        [:lu1, :lu2, :qr1, :qr2, :svd1], [1.0e-4], [1.0e-4], [:relres], :relres, NamedTuple(), nothing,
+    )
+    ids_lin_2 = Set(ps.id for ps in SciMLBenchmarkTools._build_plot_plan([lane_lin_2]).specs)
+    @test ids_lin_2 == Set(["best_of_families", "family_lu", "family_qr"])
+
+    # Linear lane with :iterative setup does not emit :all when <= 1 multi-solver family
+    lane_lin_iter = LaneSpec(
+        :factorize,
+        [mk_setup("LU1", [:lu, :direct]), mk_setup("LU2", [:lu, :direct]), mk_setup("GMRES", [:krylov, :iterative])],
+        [:lu1, :lu2, :gmres], [1.0e-4], [1.0e-4], [:relres], :relres, NamedTuple(), nothing,
+    )
+    ids_lin_iter = Set(ps.id for ps in SciMLBenchmarkTools._build_plot_plan([lane_lin_iter]).specs)
+    @test ids_lin_iter == Set(["best_of_families", "family_lu"])
+end

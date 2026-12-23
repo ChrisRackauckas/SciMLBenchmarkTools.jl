@@ -393,6 +393,13 @@ function _evaluate_opt_spec(
         end
     end
 
+    if !info.has_bounds && !info.has_cons && (
+            :constrained_only in spec.tags ||
+                Bool(get(spec.extra, :requires_constraints, false))
+        )
+        return (false, "algorithm requires box bounds or nonlinear constraints", nothing)
+    end
+
     alg = spec.factory(ctx, env)
     if info.has_bounds && !SciMLBase.allowsbounds(alg)
         return (false, "algorithm does not support box bounds (lb/ub)", nothing)

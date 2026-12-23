@@ -696,13 +696,26 @@ function _wp_report_rank(wp::WorkPrecision; error_estimate::Union{Nothing, Symbo
     return (0, mean_log_time + 0.5 * missing_frac)
 end
 
+function _has_usable_point(wp::WorkPrecision; error_estimate::Union{Nothing, Symbol} = nothing)
+    metric = something(error_estimate, Symbol(wp.error_estimate))
+    metric in propertynames(wp.errors) || throw(
+        ArgumentError(
+            "Error estimate :$metric is not available in WorkPrecision $(wp.name); " *
+                "available estimates: $(propertynames(wp.errors))"
+        )
+    )
+    errs = getproperty(wp.errors, metric)
+    n = min(length(errs), length(wp.times))
+    return any(i -> isfinite(errs[i]) && isfinite(wp.times[i]) && wp.times[i] > 0, 1:n)
+end
+
 function _best_indices(
         wp_set::WorkPrecisionSet, tag::Symbol, n::Int, metric::Symbol;
         error_estimate::Union{Nothing, Symbol} = nothing
     )
     metric === :area ||
         throw(ArgumentError("Unknown metric: $metric. Supported metrics: :area"))
-    candidates = findall(wp -> tag in wp.tags, wp_set.wps)
+    candidates = findall(wp -> tag in wp.tags && _has_usable_point(wp; error_estimate), wp_set.wps)
     isempty(candidates) && return candidates
     perm = sortperm([_wp_rank(wp_set.wps[i]; error_estimate) for i in candidates])
     return candidates[perm[1:min(n, length(perm))]]
@@ -790,7 +803,7 @@ function _best_report_indices(
         wp_set::WorkPrecisionSet, tag::Symbol, n::Int;
         error_estimate::Union{Nothing, Symbol} = nothing
     )
-    candidates = findall(wp -> tag in wp.tags, wp_set.wps)
+    candidates = findall(wp -> tag in wp.tags && _has_usable_point(wp; error_estimate), wp_set.wps)
     isempty(candidates) && return candidates
     perm = sortperm([_wp_report_rank(wp_set.wps[i]; error_estimate) for i in candidates])
     return candidates[perm[1:min(n, length(perm))]]
@@ -811,7 +824,7 @@ function _best_report_pareto_indices(
         wp_set::WorkPrecisionSet, tag::Symbol, n::Int;
         error_estimate::Union{Nothing, Symbol} = nothing
     )
-    candidates = findall(wp -> tag in wp.tags, wp_set.wps)
+    candidates = findall(wp -> tag in wp.tags && _has_usable_point(wp; error_estimate), wp_set.wps)
     isempty(candidates) && return candidates
     tiers = [_pareto_eligibility_tier(wp_set.wps[i]; error_estimate) for i in candidates]
     multi_local = findall(==(0), tiers)
